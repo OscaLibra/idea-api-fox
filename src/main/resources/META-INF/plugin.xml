@@ -1,0 +1,52 @@
+<idea-plugin>
+    <id>com.apifox.idea</id>
+    <name>IdeaApiFox</name>
+    <vendor>IdeaApiFox</vendor>
+    <description><![CDATA[
+        IDE 内置多框架全链路 API 调试插件：
+        <ul>
+            <li>支持 Spring MVC / Boot、OpenFeign、JAX-RS、Solon 源码行号图标一键跳转调试</li>
+            <li>支持全类型参数（Path / Query / JSON 泛型展开 / Multipart 文件上传）与本地端口感知</li>
+            <li>支持 JWT Bearer（离线解码）、自定义接口签名（可视化模板 + Groovy/SM3 沙箱）、OAuth 2.0（纯内网本机回调）、Cookie/Session 会话池</li>
+            <li>基于 OkHttp EventListener 的 7 阶段高精度耗时瀑布图（Waterfall）</li>
+            <li>纯离线安装包支持，零外网遥测与内网自签名 SSL 兼容</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.java</depends>
+    <depends optional="true" config-file="idea-api-fox-kotlin.xml">org.jetbrains.kotlin</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <codeInsight.lineMarkerProvider
+                language="JAVA"
+                implementationClass="com.apifox.idea.navigation.ApiEndpointLineMarkerProvider"/>
+
+        <toolWindow
+                id="IdeaApiFox"
+                anchor="right"
+                icon="/icons/toolWindow.svg"
+                factoryClass="com.apifox.idea.ui.toolwindow.ApiFoxToolWindowFactory"/>
+
+        <projectService serviceImplementation="com.apifox.idea.storage.IdeaApiFoxSettingsState"/>
+        <projectService serviceImplementation="com.apifox.idea.storage.CredentialVaultService"/>
+        <projectService serviceImplementation="com.apifox.idea.network.HttpExecutorService"/>
+        <projectService serviceImplementation="com.apifox.idea.parser.type.RuntimeServerRegistry"/>
+    </extensions>
+
+    <projectListeners>
+        <listener class="com.apifox.idea.parser.type.RuntimeProcessExecutionListener"
+                  topic="com.intellij.execution.ExecutionListener"/>
+    </projectListeners>
+
+    <actions>
+        <action id="com.apifox.idea.SendToApiFoxAction"
+                class="com.apifox.idea.navigation.SendToApiFoxAction"
+                text="发送到 IdeaApiFox 调试"
+                description="解析当前接口并在 IdeaApiFox 面板打开调试页签"
+                icon="/icons/gutterPlay.svg">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift R"/>
+        </action>
+    </actions>
+</idea-plugin>

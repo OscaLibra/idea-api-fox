@@ -1,0 +1,20 @@
+# Gradle & IntelliJ Platform build caches
+.gradle/
+.intellijPlatform/
+.kotlin/
+build/
+out/
+
+# IDE project files
+.idea/
+*.iml
+*.ipr
+*.iws
+local.properties
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Keep Gradle Wrapper jar
+!gradle/wrapper/gradle-wrapper.jar

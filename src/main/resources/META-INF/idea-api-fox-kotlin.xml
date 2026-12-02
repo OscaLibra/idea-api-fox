@@ -1,0 +1,7 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <codeInsight.lineMarkerProvider
+                language="kotlin"
+                implementationClass="com.apifox.idea.navigation.ApiEndpointLineMarkerProvider"/>
+    </extensions>
+</idea-plugin>
