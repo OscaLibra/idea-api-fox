@@ -189,9 +189,16 @@ class ResponseViewerPanel(private val project: Project) : JBPanel<ResponseViewer
         headerHost.repaint()
     }
 
-    fun setLoading() {
-        statusBadge.setStatus("发送中...", StatusPillLabel.Kind.LOADING)
-        timingChipBtn.text = "采集中..."
+    fun setLoading(debugWaiting: Boolean = false) {
+        if (debugWaiting) {
+            statusBadge.setStatus("调试等待中...", StatusPillLabel.Kind.LOADING)
+            timingChipBtn.text = "断点不限时"
+            timingChipBtn.toolTipText = "当前检测到 Debug 会话，已自动放开读取超时等待断点放行"
+        } else {
+            statusBadge.setStatus("发送中...", StatusPillLabel.Kind.LOADING)
+            timingChipBtn.text = "采集中..."
+            timingChipBtn.toolTipText = "请求发送中..."
+        }
         sizeAndConnLabel.text = ""
         sizeAndConnLabel.isVisible = false
     }
@@ -215,13 +222,19 @@ class ResponseViewerPanel(private val project: Project) : JBPanel<ResponseViewer
         currentResponse = resp
 
         val ok = resp.statusCode in 200..299
-        if (resp.statusCode > 0) {
-            statusBadge.setStatus(
-                "${resp.statusCode} ${resp.statusText}",
-                if (ok) StatusPillLabel.Kind.SUCCESS else StatusPillLabel.Kind.ERROR
-            )
-        } else {
-            statusBadge.setStatus("请求异常", StatusPillLabel.Kind.ERROR)
+        when {
+            resp.statusCode > 0 -> {
+                statusBadge.setStatus(
+                    "${resp.statusCode} ${resp.statusText}",
+                    if (ok) StatusPillLabel.Kind.SUCCESS else StatusPillLabel.Kind.ERROR
+                )
+            }
+            resp.statusText == "已取消" -> {
+                statusBadge.setStatus("已取消", StatusPillLabel.Kind.IDLE)
+            }
+            else -> {
+                statusBadge.setStatus("请求异常", StatusPillLabel.Kind.ERROR)
+            }
         }
 
         val msText = "${String.format("%.2f", resp.timing.totalMs)} ms"

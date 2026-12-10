@@ -9,6 +9,7 @@ import com.intellij.execution.process.OSProcessHandler
 import com.intellij.execution.ui.RunContentDescriptor
 import com.intellij.execution.ui.RunContentManager
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
@@ -97,6 +98,18 @@ object ProjectPortDetector {
     private val MAVEN_AT_PLACEHOLDER = Regex("""@([a-zA-Z0-9_.-]+)@""")
     private val STARTED_APP_PATTERN = Regex("""Started\s+([A-Za-z0-9_$]+)\s+in\s+[\d.]+\s+seconds""")
 
+    private data class DescriptorScanOutcome(
+        val matchedConfig: ServerBaseConfig? = null,
+        val activeCount: Int = 0,
+        val rejectedEditors: Set<Editor> = emptySet(),
+        val rejectedNamesLower: Set<String> = emptySet(),
+        val allActiveExplicitlyRejected: Boolean = false
+    )
+
+    fun clearJmxCache() {
+        jmxCacheByPid.clear()
+    }
+
     fun detectForElement(element: PsiElement, forceRefresh: Boolean = false): ServerBaseConfig {
         val pending = detectPsiPhase(element, forceRefresh)
         return resolvePendingNetworkPhase(pending, forceRefresh)
@@ -108,10 +121,10 @@ object ProjectPortDetector {
     fun detectPsiPhase(element: PsiElement, forceRefresh: Boolean = false): PendingEndpointDetection {
         val trace = mutableListOf<String>()
         val project = element.project
+        runCatching { RuntimeServerRegistry.getInstance(project).pruneTerminatedProcesses() }
         if (forceRefresh) {
             jmxCacheByPid.clear()
             NacosConfigClient.clearCache()
-            runCatching { RuntimeServerRegistry.getInstance(project).pruneTerminatedProcesses() }
             trace.add("[操作] 已清空本地 Nacos / JMX 及已终止运行态缓存，执行强制重新探测")
         }
 
@@ -123,17 +136,37 @@ object ProjectPortDetector {
         val uniqueTokens = computeUniqueTokensForModule(controllerModule, allModules)
 
         // 1A. 优先查与当前模块归属严格匹配的运行态活动进程（Run/Debug/Services）
-        detectFromRunningDescriptors(project, controllerModule, uniqueTokens, isSingleModuleProject, trace)?.let {
+        val descOutcome = detectFromRunningDescriptors(project, controllerModule, uniqueTokens, isSingleModuleProject, trace)
+        descOutcome.matchedConfig?.let {
             return PendingEndpointDetection(immediateConfig = it, traceLines = trace)
         }
 
-        // 1B. 仅在存在活动进程时，安全扫描所有 IDEA 控制台 Viewer 编辑器（严格校验启动类/模块归属，拒绝无依据保底串台）
-        detectFromAllViewerEditors(project, controllerModule, uniqueTokens, isSingleModuleProject, trace)?.let {
-            return PendingEndpointDetection(immediateConfig = it, traceLines = trace)
+        // 1B. 若活动进程并非全部被明确否定，再扫描控制台 Viewer 编辑器（严禁无主控制台 RunningApp 或日志正文串台）
+        if (descOutcome.allActiveExplicitlyRejected) {
+            trace.add("[运行态] 当前全部 ${descOutcome.activeCount} 个活动进程均归属于其他无关模块，跳过模糊控制台扫描")
+        } else {
+            detectFromAllViewerEditors(
+                project = project,
+                controllerModule = controllerModule,
+                uniqueTokens = uniqueTokens,
+                isSingleModuleProject = isSingleModuleProject,
+                excludedEditors = descOutcome.rejectedEditors,
+                excludedNamesLower = descOutcome.rejectedNamesLower,
+                trace = trace
+            )?.let {
+                return PendingEndpointDetection(immediateConfig = it, traceLines = trace)
+            }
         }
 
-        // 1C. 匹配 RuntimeServerRegistry 中记录且严格归属于当前模块的服务（绝不盲取 firstOrNull）
-        detectFromRegistryCache(project, controllerModule, uniqueTokens, isSingleModuleProject, trace)?.let {
+        // 1C. 匹配 RuntimeServerRegistry 中记录且严格归属于当前模块的服务（绝不盲取 firstOrNull，且跳过已被 1A 否决的进程）
+        detectFromRegistryCache(
+            project = project,
+            controllerModule = controllerModule,
+            uniqueTokens = uniqueTokens,
+            isSingleModuleProject = isSingleModuleProject,
+            excludedNamesLower = descOutcome.rejectedNamesLower,
+            trace = trace
+        )?.let {
             return PendingEndpointDetection(immediateConfig = it, traceLines = trace)
         }
 
@@ -190,10 +223,10 @@ object ProjectPortDetector {
         uniqueTokens: Set<String>,
         isSingleModuleProject: Boolean,
         trace: MutableList<String>
-    ): ServerBaseConfig? {
+    ): DescriptorScanOutcome {
         val descriptors: List<RunContentDescriptor> = runCatching {
             RunContentManager.getInstance(project).allDescriptors
-        }.getOrNull() ?: return null
+        }.getOrNull() ?: return DescriptorScanOutcome()
 
         val activeDescriptors = descriptors.filter { desc ->
             val h = desc.processHandler
@@ -201,7 +234,7 @@ object ProjectPortDetector {
         }
         if (activeDescriptors.isEmpty()) {
             trace.add("[运行态] RunContentManager 中无活动进程")
-            return null
+            return DescriptorScanOutcome()
         }
 
         trace.add("[运行态] 发现 ${activeDescriptors.size} 个活动运行描述符: ${activeDescriptors.joinToString { it.displayName }}")
@@ -213,22 +246,28 @@ object ProjectPortDetector {
         data class ScoredDesc(val desc: RunContentDescriptor, val score: Int, val hostModule: Module?)
 
         val candidates = mutableListOf<ScoredDesc>()
+        val rejectedEditors = HashSet<Editor>()
+        val rejectedNamesLower = HashSet<String>()
+        var explicitlyRejectedCount = 0
+
         for (desc in activeDescriptors) {
             val handler = desc.processHandler ?: continue
             val runName = desc.displayName
             val regSrv = registry?.getByHandler(handler) ?: registry?.getByRunName(runName)
             val matchedConfig = configs.firstOrNull { it.name == runName }
             val cmdLine = (handler as? OSProcessHandler)?.commandLine.orEmpty()
+            val cmdMainClass = extractMainClassFromCmdLine(cmdLine)
 
             val hostModule: Module? = (matchedConfig as? ModuleBasedConfiguration<*, *>)?.configurationModule?.module
                 ?: resolveModuleByName(allModules, regSrv?.moduleName)
                 ?: resolveModuleByWorkingDir(regSrv?.workingDir, allModules)
                 ?: resolveModuleByClassName(project, regSrv?.mainClass)
-                ?: resolveModuleByClassName(project, extractMainClassFromCmdLine(cmdLine))
+                ?: resolveModuleByClassName(project, cmdMainClass)
                 ?: resolveModuleByClassName(project, runName)
 
             val depends = (hostModule != null && controllerModule != null && isModuleDependingOn(hostModule, controllerModule))
-            val textHints = listOfNotNull(runName, regSrv?.moduleName, regSrv?.mainClass, cmdLine).joinToString(" ")
+            // 仅传入运行配置名、模块名与精准主类名，绝不拼接整条含 -classpath 的命令行
+            val textHints = listOfNotNull(runName, regSrv?.moduleName, regSrv?.mainClass, cmdMainClass).joinToString(" ")
             val score = evaluateRuntimeModuleMatch(
                 controllerModule = controllerModule,
                 hostModule = hostModule,
@@ -241,6 +280,18 @@ object ProjectPortDetector {
 
             if (score < 0) {
                 trace.add("[运行态] 跳过不相关服务进程: $runName (宿主模块=${hostModule?.name ?: "未知"}, 目标模块=${controllerModule?.name ?: "未知"})")
+                rejectedEditors.addAll(extractConsoleEditors(desc))
+                listOfNotNull(runName, regSrv?.mainClass, cmdMainClass)
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotBlank() }
+                    .forEach {
+                        rejectedNamesLower.add(it)
+                        val simple = it.substringAfterLast('.')
+                        if (simple.isNotBlank()) rejectedNamesLower.add(simple)
+                    }
+                if (hostModule != null || !regSrv?.moduleName.isNullOrBlank()) {
+                    explicitlyRejectedCount++
+                }
                 continue
             }
             candidates.add(ScoredDesc(desc, score, hostModule))
@@ -253,74 +304,144 @@ object ProjectPortDetector {
             val cachedSrv = registry?.getByHandler(handler) ?: registry?.getByRunName(runName)
             if (cachedSrv != null) {
                 trace.add("[运行态] 命中监听缓存 $runName (score=$score, 模块=${hostModule?.name ?: "未知"}) -> port=${cachedSrv.port}, ctx=${cachedSrv.contextPath}")
-                return ServerBaseConfig(
-                    scheme = cachedSrv.scheme,
-                    host = "localhost",
-                    port = cachedSrv.port,
-                    contextPath = cachedSrv.contextPath,
-                    appName = runName,
-                    detected = true,
-                    originType = UrlOriginType.RUNTIME_PROCESS,
-                    originSourceName = runName,
-                    originDetailTooltip = "运行态进程监听缓存 | 应用: $runName | 模块: ${hostModule?.name ?: "单模块"} | PID: ${cachedSrv.pid ?: "未知"}"
+                return DescriptorScanOutcome(
+                    matchedConfig = ServerBaseConfig(
+                        scheme = cachedSrv.scheme,
+                        host = "localhost",
+                        port = cachedSrv.port,
+                        contextPath = cachedSrv.contextPath,
+                        appName = runName,
+                        detected = true,
+                        originType = UrlOriginType.RUNTIME_PROCESS,
+                        originSourceName = runName,
+                        originDetailTooltip = "运行态进程监听缓存 | 应用: $runName | 模块: ${hostModule?.name ?: "单模块"} | PID: ${cachedSrv.pid ?: "未知"}"
+                    ),
+                    activeCount = activeDescriptors.size,
+                    rejectedEditors = rejectedEditors,
+                    rejectedNamesLower = rejectedNamesLower
                 )
             }
 
+            // 直接读取当前已鉴权匹配描述符自有的控制台文本（不退化为无主 RunningApp）
+            for (descEditor in extractConsoleEditors(desc)) {
+                val text = ReadAction.compute<String, RuntimeException> { descEditor.document.text }
+                val parsed = RuntimeServerRegistry.parseWebServerStartupLog(text)
+                if (parsed != null) {
+                    val normCtx = ServerBaseConfig.normalizeContextPath(parsed.third)
+                    trace.add("[运行态] 直接命中描述符控制台日志 $runName (score=$score) -> ${parsed.first}://localhost:${parsed.second}$normCtx")
+                    return DescriptorScanOutcome(
+                        matchedConfig = ServerBaseConfig(
+                            scheme = parsed.first,
+                            host = "localhost",
+                            port = parsed.second,
+                            contextPath = normCtx,
+                            appName = runName,
+                            detected = true,
+                            originType = UrlOriginType.RUNTIME_PROCESS,
+                            originSourceName = runName,
+                            originDetailTooltip = "运行态进程控制台 | 应用: $runName | 模块: ${hostModule?.name ?: "单模块"} | 协议: ${parsed.first}"
+                        ),
+                        activeCount = activeDescriptors.size,
+                        rejectedEditors = rejectedEditors,
+                        rejectedNamesLower = rejectedNamesLower
+                    )
+                }
+            }
+
             if (handler is OSProcessHandler) {
-                detectViaJmx(handler, runName, trace)?.let { return it }
+                detectViaJmx(handler, runName, trace)?.let { jmxCfg ->
+                    return DescriptorScanOutcome(
+                        matchedConfig = jmxCfg,
+                        activeCount = activeDescriptors.size,
+                        rejectedEditors = rejectedEditors,
+                        rejectedNamesLower = rejectedNamesLower
+                    )
+                }
             }
         }
-        return null
+        return DescriptorScanOutcome(
+            matchedConfig = null,
+            activeCount = activeDescriptors.size,
+            rejectedEditors = rejectedEditors,
+            rejectedNamesLower = rejectedNamesLower,
+            allActiveExplicitlyRejected = (activeDescriptors.isNotEmpty() && explicitlyRejectedCount == activeDescriptors.size)
+        )
     }
 
     /**
      * 线程安全地扫描 IDEA 当前项目所有只读控制台 Viewer 编辑器（通杀 Run / Debug / Services 窗口）：
-     * 仅在存在活动进程时启用，并强制校验启动类 / 独有词根与当前模块的归属，严禁将 A 服务日志串台给 B 服务。
+     * 仅在存在未明确归属的活动进程时启用，并强制校验启动类/宿主模块归属，严禁无主控制台 RunningApp 或日志正文串台给兄弟服务。
      */
     private fun detectFromAllViewerEditors(
         project: Project,
         controllerModule: Module?,
         uniqueTokens: Set<String>,
         isSingleModuleProject: Boolean,
+        excludedEditors: Set<Editor>,
+        excludedNamesLower: Set<String>,
         trace: MutableList<String>
     ): ServerBaseConfig? {
-        val activeDescriptors = runCatching {
-            RunContentManager.getInstance(project).allDescriptors.filter { desc ->
-                val h = desc.processHandler
-                h != null && !h.isProcessTerminated && !h.isProcessTerminating
-            }
+        val allDescriptors = runCatching {
+            RunContentManager.getInstance(project).allDescriptors
         }.getOrDefault(emptyList())
+        val activeDescriptors = allDescriptors.filter { desc ->
+            val h = desc.processHandler
+            h != null && !h.isProcessTerminated && !h.isProcessTerminating
+        }
         if (activeDescriptors.isEmpty()) {
             trace.add("[控制台编辑器] 当前无活动运行进程，跳过历史控制台日志扫描")
             return null
         }
 
-        val editors = runCatching { EditorFactory.getInstance().allEditors }.getOrNull() ?: return null
+        val terminatedDescriptors = allDescriptors.filter { desc ->
+            val h = desc.processHandler
+            h != null && (h.isProcessTerminated || h.isProcessTerminating)
+        }
+        val skipEditors = HashSet<Editor>(excludedEditors)
+        for (td in terminatedDescriptors) {
+            skipEditors.addAll(extractConsoleEditors(td))
+        }
+        val activeNamesLower = activeDescriptors.map { it.displayName.lowercase() }.toSet()
+        val terminatedNamesLower = terminatedDescriptors
+            .map { it.displayName.lowercase() }
+            .filter { it !in activeNamesLower }
+            .toSet()
+        val combinedExcludedNamesLower = terminatedNamesLower + excludedNamesLower
+
+        val activeEditors = activeDescriptors.flatMap { extractConsoleEditors(it) }.toSet()
+        val editors = (activeEditors + runCatching { EditorFactory.getInstance().allEditors.toList() }.getOrDefault(emptyList())).distinct()
         val candidates = mutableListOf<Triple<Int, ServerBaseConfig, String>>()
 
         for (editor in editors) {
             if (editor.project != project || !editor.isViewer) continue
+            if (editor in skipEditors) continue
             val text = ReadAction.compute<String, RuntimeException> { editor.document.text }
             if (text.isBlank()) continue
 
             val parsed = RuntimeServerRegistry.parseWebServerStartupLog(text) ?: continue
             val appName = STARTED_APP_PATTERN.findAll(text).lastOrNull()?.groupValues?.get(1) ?: ""
+            if (appName.isNotBlank()) {
+                val appLower = appName.lowercase()
+                if (combinedExcludedNamesLower.any { it == appLower || it.contains(appLower) || appLower.contains(it) } &&
+                    activeNamesLower.none { it.contains(appLower) && it !in excludedNamesLower }
+                ) {
+                    trace.add("[控制台编辑器] 跳过已停止或已否决服务的控制台日志 ($appName)")
+                    continue
+                }
+            }
+
             val hostModule = resolveModuleByClassName(project, appName)
             val depends = (hostModule != null && controllerModule != null && isModuleDependingOn(hostModule, controllerModule))
-
-            // 仅截取启动命令行与末尾启动摘要参与匹配，避免异常堆栈或远程 Feign 调用日志里的词误伤
-            val lines = text.lines()
-            val snippet = (lines.take(15) + listOf(appName) + lines.takeLast(30)).joinToString("\n")
-            val score = evaluateRuntimeModuleMatch(
+            val score = evaluateViewerEditorMatch(
                 controllerModule = controllerModule,
                 hostModule = hostModule,
                 dependsOnController = depends,
-                candidateText = snippet,
+                appName = appName,
                 uniqueModuleTokens = uniqueTokens,
                 isSingleModuleProject = isSingleModuleProject
             )
             if (score < 0) {
-                trace.add("[控制台编辑器] 跳过不相关控制台日志 (${appName.ifBlank { "未知应用" }}, 宿主模块=${hostModule?.name ?: "未知"})")
+                trace.add("[控制台编辑器] 跳过无关或无明确宿主模块的控制台日志 (${appName.ifBlank { "无主控制台" }}, 宿主模块=${hostModule?.name ?: "未知"})")
                 continue
             }
 
@@ -353,11 +474,63 @@ object ProjectPortDetector {
         return null
     }
 
+    internal fun evaluateViewerEditorMatch(
+        controllerModule: Module?,
+        hostModule: Module?,
+        dependsOnController: Boolean,
+        appName: String,
+        uniqueModuleTokens: Set<String>,
+        isSingleModuleProject: Boolean
+    ): Int {
+        // 多模块工程下严禁无启动类名且无宿主模块的控制台日志（RunningApp）冒充任何服务
+        if (!isSingleModuleProject && hostModule == null && appName.isBlank()) {
+            return -1
+        }
+        return evaluateRuntimeModuleMatch(
+            controllerModule = controllerModule,
+            hostModule = hostModule,
+            dependsOnController = dependsOnController,
+            candidateText = appName,
+            uniqueModuleTokens = uniqueModuleTokens,
+            isSingleModuleProject = isSingleModuleProject
+        )
+    }
+
+    private fun extractConsoleEditors(desc: RunContentDescriptor): List<Editor> {
+        val result = linkedSetOf<Editor>()
+        val console = runCatching { desc.executionConsole }.getOrNull()
+        if (console != null) {
+            runCatching { console.javaClass.getMethod("getEditor").invoke(console) as? Editor }
+                .getOrNull()?.let { result.add(it) }
+            runCatching {
+                val primary = console.javaClass.getMethod("getPrimaryConsoleView").invoke(console)
+                primary?.javaClass?.getMethod("getEditor")?.invoke(primary) as? Editor
+            }.getOrNull()?.let { result.add(it) }
+        }
+        val rootComp = runCatching { desc.component }.getOrNull()
+        if (rootComp != null) {
+            collectComponentEditors(rootComp, result, 0)
+        }
+        return result.toList()
+    }
+
+    private fun collectComponentEditors(comp: java.awt.Component, out: MutableSet<Editor>, depth: Int) {
+        if (depth > 16) return
+        runCatching { comp.javaClass.getMethod("getEditor").invoke(comp) as? Editor }
+            .getOrNull()?.let { out.add(it) }
+        if (comp is java.awt.Container) {
+            for (child in comp.components) {
+                collectComponentEditors(child, out, depth + 1)
+            }
+        }
+    }
+
     private fun detectFromRegistryCache(
         project: Project,
         controllerModule: Module?,
         uniqueTokens: Set<String>,
         isSingleModuleProject: Boolean,
+        excludedNamesLower: Set<String>,
         trace: MutableList<String>
     ): ServerBaseConfig? {
         val registry = runCatching { RuntimeServerRegistry.getInstance(project) }.getOrNull() ?: return null
@@ -372,6 +545,12 @@ object ProjectPortDetector {
         var bestHostModule: Module? = null
 
         for (srv in servers) {
+            val srvAppLower = srv.appName.trim().lowercase()
+            val srvMainSimple = srv.mainClass?.trim()?.substringAfterLast('.')?.lowercase().orEmpty()
+            if (srvAppLower in excludedNamesLower || (srvMainSimple.isNotEmpty() && srvMainSimple in excludedNamesLower)) {
+                trace.add("[运行态缓存] 跳过已否决服务缓存: ${srv.appName}")
+                continue
+            }
             val matchedConfig = runConfigs.firstOrNull { it.name == srv.appName }
             val hostModule: Module? = resolveModuleByName(allModules, srv.moduleName)
                 ?: (matchedConfig as? ModuleBasedConfiguration<*, *>)?.configurationModule?.module
@@ -521,7 +700,7 @@ object ProjectPortDetector {
         return if (modules.size == 1) modules.first() else null
     }
 
-    private fun extractMainClassFromCmdLine(cmdLine: String): String? {
+    internal fun extractMainClassFromCmdLine(cmdLine: String): String? {
         if (cmdLine.isBlank()) return null
         val tokens = cmdLine.split(Regex("""\s+"""))
         for (i in tokens.indices.reversed()) {
@@ -534,7 +713,7 @@ object ProjectPortDetector {
         return null
     }
 
-    private fun isModuleDependingOn(sourceModule: Module, targetModule: Module): Boolean {
+    internal fun isModuleDependingOn(sourceModule: Module, targetModule: Module): Boolean {
         val visited = hashSetOf<Module>()
         val queue = ArrayDeque<Module>()
         queue.add(sourceModule)

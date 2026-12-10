@@ -2,9 +2,14 @@ package com.apifox.idea.network
 
 import com.apifox.idea.auth.*
 import com.apifox.idea.model.*
+import com.apifox.idea.parser.type.RuntimeServerRegistry
 import com.apifox.idea.storage.IdeaApiFoxSettingsState
+import com.apifox.idea.util.MimeTypeDetector
+import com.intellij.execution.process.OSProcessHandler
+import com.intellij.execution.ui.RunContentManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.project.Project
+import com.intellij.xdebugger.XDebuggerManager
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -14,12 +19,14 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -33,21 +40,57 @@ class HttpExecutorService(private val project: Project) {
 
     private val sharedConnectionPool = ConnectionPool(16, 5, TimeUnit.MINUTES)
 
-    fun executeAsync(endpoint: ApiEndpointModel): CompletableFuture<ApiResponseModel> {
+    fun executeAsync(
+        endpoint: ApiEndpointModel,
+        activeCallRef: AtomicReference<Call?>? = null
+    ): CompletableFuture<ApiResponseModel> {
         return CompletableFuture.supplyAsync {
-            executeBlocking(endpoint)
+            executeBlocking(endpoint, activeCallRef = activeCallRef)
         }
     }
 
-    fun executeBlocking(endpoint: ApiEndpointModel): ApiResponseModel {
+    fun isProjectInDebugMode(): Boolean {
+        val registryDebug = runCatching {
+            RuntimeServerRegistry.getInstance(project).hasActiveDebugProcess()
+        }.getOrDefault(false)
+        if (registryDebug) return true
+
+        val xdebugActive = runCatching {
+            XDebuggerManager.getInstance(project).debugSessions.any { !it.isStopped }
+        }.getOrDefault(false)
+        if (xdebugActive) return true
+
+        return runCatching {
+            RunContentManager.getInstance(project).allDescriptors.any { desc ->
+                val h = desc.processHandler
+                h != null && !h.isProcessTerminated && !h.isProcessTerminating &&
+                    ((h as? OSProcessHandler)?.commandLine?.contains("-agentlib:jdwp", ignoreCase = true) == true)
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun resolveEffectiveReadTimeoutMs(netSettings: OfflineNetworkSettings, debugActive: Boolean): Long {
+        return if (netSettings.disableReadTimeoutInDebug && debugActive) {
+            0L
+        } else {
+            netSettings.readTimeoutMs.coerceAtLeast(0L)
+        }
+    }
+
+    fun executeBlocking(
+        endpoint: ApiEndpointModel,
+        activeCallRef: AtomicReference<Call?>? = null,
+        debugActiveOverride: Boolean? = null
+    ): ApiResponseModel {
         val settings = IdeaApiFoxSettingsState.getInstance(project)
         val env = settings.getCurrentEnv()
         val cookieJar = EnvironmentCookieJar(settings)
-        val baseClient = buildOkHttpClient(settings.networkSettings, cookieJar)
+        val debugActive = debugActiveOverride ?: isProjectInDebugMode()
+        val baseClient = buildOkHttpClient(settings.networkSettings, cookieJar, debugActive = debugActive)
 
         val resolvedAuth = settings.resolveAuthForEndpoint(endpoint.authConfig)
         val inheritGlobal = endpoint.authConfig.scope != AuthScope.SINGLE_OVERRIDE
-        var finalResp = executeSingleAttempt(endpoint, resolvedAuth, inheritGlobal, env, settings, baseClient, cookieJar)
+        var finalResp = executeSingleAttempt(endpoint, resolvedAuth, inheritGlobal, env, settings, baseClient, cookieJar, activeCallRef)
 
         // 若启用了 OAuth 2.0 401 自动刷新且存在 refresh_token，自动静默续期并重发一次请求
         if (finalResp.statusCode == 401 &&
@@ -65,7 +108,7 @@ class HttpExecutorService(private val project: Project) {
                 if (inheritGlobal) {
                     syncOAuthTokenToGlobal(settings, resolvedAuth.oauth2)
                 }
-                finalResp = executeSingleAttempt(endpoint, resolvedAuth, inheritGlobal, env, settings, baseClient, cookieJar)
+                finalResp = executeSingleAttempt(endpoint, resolvedAuth, inheritGlobal, env, settings, baseClient, cookieJar, activeCallRef)
             }
         }
 
@@ -123,11 +166,13 @@ class HttpExecutorService(private val project: Project) {
         env: EnvProfile,
         settings: IdeaApiFoxSettingsState,
         baseClient: OkHttpClient,
-        cookieJar: EnvironmentCookieJar
+        cookieJar: EnvironmentCookieJar,
+        activeCallRef: AtomicReference<Call?>? = null
     ): ApiResponseModel {
         val prepareStart = System.nanoTime()
         var prepareNote = "环境变量插值完成"
         var timingListener: TimingEventListener? = null
+        var createdCall: Call? = null
 
         return try {
             val envVars = env.variables
@@ -242,46 +287,71 @@ class HttpExecutorService(private val project: Project) {
                 .eventListener(activeListener)
                 .build()
 
-            timedClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val respBytes = resp.body?.bytes() ?: ByteArray(0)
-                val ct = resp.header("Content-Type") ?: "application/octet-stream"
-                val respHeaders = resp.headers.toMultimap().flatMap { (k, vals) -> vals.map { k to it } }
-                val capturedCookies = cookieJar.consumeLastCaptured()
-                val textBody = if (isTextLikeContentType(ct)) {
-                    String(respBytes, Charsets.UTF_8)
-                } else {
-                    "[二进制响应内容，类型: $ct，大小: ${respBytes.size} bytes]"
-                }
+            val call = timedClient.newCall(reqBuilder.build())
+            createdCall = call
+            activeCallRef?.set(call)
+            try {
+                call.execute().use { resp ->
+                    val respBytes = resp.body?.bytes() ?: ByteArray(0)
+                    val ct = resp.header("Content-Type") ?: "application/octet-stream"
+                    val respHeaders = resp.headers.toMultimap().flatMap { (k, vals) -> vals.map { k to it } }
+                    val capturedCookies = cookieJar.consumeLastCaptured()
+                    val textBody = if (isTextLikeContentType(ct)) {
+                        String(respBytes, Charsets.UTF_8)
+                    } else {
+                        "[二进制响应内容，类型: $ct，大小: ${respBytes.size} bytes]"
+                    }
 
-                // 执行后置提取规则（如登录接口提取 accessToken 写入环境变量）
-                if (endpoint.extractRules.isNotEmpty() && isTextLikeContentType(ct)) {
-                    ResponseExtractor.extractAndApply(endpoint.extractRules, textBody, respHeaders, env.variables)
-                }
+                    // 执行后置提取规则（如登录接口提取 accessToken 写入环境变量）
+                    if (endpoint.extractRules.isNotEmpty() && isTextLikeContentType(ct)) {
+                        ResponseExtractor.extractAndApply(endpoint.extractRules, textBody, respHeaders, env.variables)
+                    }
 
-                ApiResponseModel(
-                    statusCode = resp.code,
-                    statusText = resp.message.ifBlank { "OK" },
-                    timing = activeListener.buildSnapshot(),
-                    headers = respHeaders,
-                    capturedCookies = capturedCookies,
-                    bodyBytes = respBytes,
-                    bodyText = textBody,
-                    contentType = ct,
-                    sizeBytes = respBytes.size.toLong()
-                )
+                    ApiResponseModel(
+                        statusCode = resp.code,
+                        statusText = resp.message.ifBlank { "OK" },
+                        timing = activeListener.buildSnapshot(),
+                        headers = respHeaders,
+                        capturedCookies = capturedCookies,
+                        bodyBytes = respBytes,
+                        bodyText = textBody,
+                        contentType = ct,
+                        sizeBytes = respBytes.size.toLong()
+                    )
+                }
+            } finally {
+                activeCallRef?.compareAndSet(call, null)
             }
         } catch (e: Exception) {
             val endNano = System.nanoTime()
+            if (createdCall?.isCanceled() == true) {
+                val snapshot = timingListener?.buildSnapshot() ?: TimingEventListener(prepareStart, endNano, prepareNote).buildSnapshot()
+                return ApiResponseModel(
+                    statusCode = 0,
+                    statusText = "已取消",
+                    timing = snapshot.copy(
+                        failedStage = "已手动取消",
+                        errorMessage = "请求已被用户手动取消"
+                    ),
+                    bodyText = "请求已被用户手动取消",
+                    errorMessage = "请求已取消"
+                )
+            }
+            val friendlyMsg = if (e is SocketTimeoutException && (e.message?.contains("Read timed out", ignoreCase = true) == true || e.message?.contains("timeout", ignoreCase = true) == true)) {
+                "${e.message ?: "Read timed out"}（若正在断点调试，请确认已开启「更多 -> 离线内网与代理设置 -> Debug 调试模式自动禁用读取超时」，或调大读取超时时间）"
+            } else {
+                e.message ?: e.toString()
+            }
             val snapshot = timingListener?.buildSnapshot() ?: TimingEventListener(prepareStart, endNano, prepareNote).buildSnapshot().copy(
                 failedStage = "1. 前置准备 / 请求构建",
-                errorMessage = "${e.javaClass.simpleName}: ${e.message}"
+                errorMessage = "${e.javaClass.simpleName}: $friendlyMsg"
             )
             ApiResponseModel(
                 statusCode = 0,
                 statusText = e.javaClass.simpleName,
                 timing = snapshot,
-                bodyText = "请求执行失败：${e.message ?: e.toString()}",
-                errorMessage = e.message ?: e.toString()
+                bodyText = "请求执行失败：$friendlyMsg",
+                errorMessage = friendlyMsg
             )
         }
     }
@@ -315,15 +385,19 @@ class HttpExecutorService(private val project: Project) {
                     if (!item.enabled || item.name.isBlank()) continue
                     hasPart = true
                     if (item.fieldType == FormFieldType.FILE) {
-                        val file = File(item.value.trim())
+                        val resolvedPath = VariableInterpolator.interpolate(item.value.trim(), envVars)
+                        val file = File(resolvedPath)
                         if (file.exists() && file.isFile) {
+                            val detectedMime = MimeTypeDetector.detectContentType(file)
+                            val mediaType = detectedMime.toMediaTypeOrNull()
+                                ?: MimeTypeDetector.DEFAULT_BINARY_MIME.toMediaTypeOrNull()
                             mb.addFormDataPart(
                                 item.name,
                                 file.name,
-                                file.asRequestBody("application/octet-stream".toMediaTypeOrNull())
+                                file.asRequestBody(mediaType)
                             )
                         } else {
-                            throw IOException("上传文件不存在: ${item.value}")
+                            throw IOException("上传文件不存在: $resolvedPath")
                         }
                     } else {
                         mb.addFormDataPart(item.name, VariableInterpolator.interpolate(item.value, envVars))
@@ -337,13 +411,23 @@ class HttpExecutorService(private val project: Project) {
         }
     }
 
-    fun buildOkHttpClient(netSettings: OfflineNetworkSettings, cookieJar: CookieJar): OkHttpClient {
+    fun buildOkHttpClient(
+        netSettings: OfflineNetworkSettings,
+        cookieJar: CookieJar,
+        debugActive: Boolean = false
+    ): OkHttpClient {
+        val effectiveReadTimeout = resolveEffectiveReadTimeoutMs(netSettings, debugActive)
+        val effectiveWriteTimeout = if (netSettings.disableReadTimeoutInDebug && debugActive) {
+            0L
+        } else {
+            netSettings.writeTimeoutMs.coerceAtLeast(0L)
+        }
         val builder = OkHttpClient.Builder()
             .connectionPool(sharedConnectionPool)
             .cookieJar(cookieJar)
-            .connectTimeout(netSettings.connectTimeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(netSettings.readTimeoutMs, TimeUnit.MILLISECONDS)
-            .writeTimeout(netSettings.writeTimeoutMs, TimeUnit.MILLISECONDS)
+            .connectTimeout(netSettings.connectTimeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            .readTimeout(effectiveReadTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(effectiveWriteTimeout, TimeUnit.MILLISECONDS)
 
         val proxy = when (netSettings.proxyMode) {
             ProxyMode.NO_PROXY -> Proxy.NO_PROXY

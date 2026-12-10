@@ -6,6 +6,7 @@ import com.apifox.idea.auth.VariableInterpolator
 import com.apifox.idea.model.*
 import com.apifox.idea.storage.IdeaApiFoxSettingsState
 import com.google.gson.GsonBuilder
+import java.io.File
 
 /**
  * 一键生成可执行的 cURL 命令，以及纯离线 JSON 配置的导入与导出。
@@ -98,7 +99,9 @@ object ExportAndCurlUtils {
             BodyMode.FORM_DATA -> {
                 for (f in endpoint.formData.filter { it.enabled && it.name.isNotBlank() }) {
                     if (f.fieldType == FormFieldType.FILE) {
-                        lines.add("  -F \"${f.name}=@${f.value}\"")
+                        val resolvedPath = VariableInterpolator.interpolate(f.value.trim(), envVars)
+                        val mime = MimeTypeDetector.detectContentType(File(resolvedPath))
+                        lines.add("  -F \"${f.name}=@${resolvedPath};type=$mime\"")
                     } else {
                         lines.add("  -F \"${f.name}=${VariableInterpolator.interpolate(f.value, envVars)}\"")
                     }

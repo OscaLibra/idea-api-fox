@@ -3,6 +3,10 @@ package com.apifox.idea.ui.toolwindow
 import com.apifox.idea.model.*
 import com.apifox.idea.navigation.SafeEndpointParser
 import com.apifox.idea.parser.spi.FrameworkEndpointDispatcher
+import com.apifox.idea.parser.type.ProjectPortDetector
+import com.apifox.idea.parser.type.RuntimeServerEvent
+import com.apifox.idea.parser.type.RuntimeServerEventKind
+import com.apifox.idea.parser.type.RuntimeServerRegistry
 import com.apifox.idea.storage.IdeaApiFoxSettingsState
 import com.apifox.idea.ui.common.*
 import com.apifox.idea.ui.request.AuthConfigPanel
@@ -43,6 +47,8 @@ import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import javax.swing.*
 import javax.swing.table.DefaultTableModel
 
@@ -74,6 +80,10 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
 
     private val settings = IdeaApiFoxSettingsState.getInstance(project)
     private var currentTier: WidthTier = WidthTier.WIDE
+    private val runtimeRefreshLock = Any()
+    private var pendingRefreshFuture: ScheduledFuture<*>? = null
+    private var pendingTerminatedRefresh = false
+    private val pendingRefreshEvents = mutableListOf<RuntimeServerEvent>()
 
     // 第一层全局顶栏（按使用频率左右分区）
     private val envPill: SegmentedEnvPill = SegmentedEnvPill(
@@ -220,6 +230,105 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
         }
         refreshCookieCount()
         refreshGlobalAuthSummary()
+
+        RuntimeServerRegistry.getInstance(project).addStateListener { ev ->
+            scheduleRuntimeOriginRefresh(ev)
+        }
+    }
+
+    private fun scheduleRuntimeOriginRefresh(event: RuntimeServerEvent) {
+        if (event.kind == RuntimeServerEventKind.TERMINATED) {
+            ProjectPortDetector.clearJmxCache()
+        }
+        synchronized(runtimeRefreshLock) {
+            if (event.kind == RuntimeServerEventKind.TERMINATED) {
+                pendingTerminatedRefresh = true
+            }
+            pendingRefreshEvents.add(event)
+            pendingRefreshFuture?.cancel(false)
+            pendingRefreshFuture = AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                {
+                    val hasTerminated: Boolean
+                    val eventsCopy: List<RuntimeServerEvent>
+                    synchronized(runtimeRefreshLock) {
+                        hasTerminated = pendingTerminatedRefresh
+                        pendingTerminatedRefresh = false
+                        eventsCopy = pendingRefreshEvents.toList()
+                        pendingRefreshEvents.clear()
+                    }
+                    if (!project.isDisposed) {
+                        applyRuntimeOriginRefreshOnUi(hasTerminated, eventsCopy)
+                    }
+                },
+                300L,
+                TimeUnit.MILLISECONDS
+            )
+        }
+    }
+
+    private fun applyRuntimeOriginRefreshOnUi(
+        hasTerminated: Boolean,
+        events: List<RuntimeServerEvent>
+    ) {
+        SwingUtilities.invokeLater {
+            if (project.isDisposed) return@invokeLater
+            val panels = tabPanels.values.toList()
+            if (panels.isEmpty()) return@invokeLater
+
+            val eventModules = events.mapNotNull { it.moduleName?.takeIf { m -> m.isNotBlank() } }.distinct()
+            val allEventsHaveModule = events.isNotEmpty() && eventModules.size == events.size
+
+            val candidates = panels.filter { panel ->
+                val ep = panel.model
+                if (hasTerminated) {
+                    ep.originType == UrlOriginType.RUNTIME_PROCESS ||
+                        events.any { ev ->
+                            (!ev.moduleName.isNullOrBlank() && ev.moduleName == ep.moduleName) ||
+                                (ev.runName.isNotBlank() && ev.runName == ep.originSourceName)
+                        }
+                } else {
+                    if (ep.classQualifiedName.isBlank() || ep.methodName.isBlank()) return@filter false
+                    if (!allEventsHaveModule || ep.moduleName.isBlank()) return@filter true
+                    if (eventModules.any { it.equals(ep.moduleName, ignoreCase = true) }) return@filter true
+                    val modMgr = ModuleManager.getInstance(project)
+                    val epMod = modMgr.findModuleByName(ep.moduleName) ?: return@filter true
+                    eventModules.any { evModName ->
+                        val evMod = modMgr.findModuleByName(evModName)
+                        evMod != null && ProjectPortDetector.isModuleDependingOn(evMod, epMod)
+                    }
+                }
+            }
+            if (candidates.isEmpty()) return@invokeLater
+
+            val withSource = candidates.filter {
+                it.model.classQualifiedName.isNotBlank() && it.model.methodName.isNotBlank()
+            }
+            if (hasTerminated) {
+                candidates
+                    .filter { it.model.classQualifiedName.isBlank() || it.model.methodName.isBlank() }
+                    .forEach { panel ->
+                        panel.resetStaleRuntimeOriginToFallback()
+                        settings.savedEndpoints[panel.model.endpointId] = panel.model.deepCopy()
+                    }
+            }
+
+            if (withSource.isNotEmpty()) {
+                DumbService.getInstance(project).runWhenSmart {
+                    if (project.isDisposed) return@runWhenSmart
+                    withSource.forEach { panel ->
+                        val ep = panel.model
+                        reparseEndpointAsync(ep, forceRefresh = false) { fresh ->
+                            if (fresh != null) {
+                                syncDetectedBaseUrlToLocalEnv(fresh.url)
+                                panel.updateEndpointRouting(fresh)
+                                settings.savedEndpoints[panel.model.endpointId] = panel.model.deepCopy()
+                                syncEndpointTabBar()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun openOrFocusEndpoint(endpoint: ApiEndpointModel) {
@@ -967,6 +1076,9 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
         }
         val hostField = JBTextField(net.proxyHost)
         val portField = JBTextField(net.proxyPort.toString())
+        val connectTimeoutField = JBTextField(net.connectTimeoutMs.toString())
+        val readTimeoutField = JBTextField(net.readTimeoutMs.toString())
+        val debugDisableTimeoutCheck = JBCheckBox("Debug 调试模式自动禁用读取超时（防进断点触发 Read timed out）", net.disableReadTimeoutInDebug)
         val sslCheck = JBCheckBox("忽略内网自签名 SSL 证书与域名校验", net.ignoreSslVerify)
         val dnsCheck = JBCheckBox("禁用远程反向 DNS 查找 (纯 IP 直连防阻塞)", net.disableReverseDns)
 
@@ -977,7 +1089,7 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
             }
 
             override fun createCenterPanel(): JComponent {
-                val p = JPanel(GridBagLayout()).apply { preferredSize = Dimension(480, 220) }
+                val p = JPanel(GridBagLayout()).apply { preferredSize = Dimension(520, 310) }
                 val gbc = GridBagConstraints().apply {
                     fill = GridBagConstraints.HORIZONTAL
                     insets = JBUI.insets(4, 6)
@@ -988,8 +1100,13 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
                 gbc.gridx = 1; gbc.weightx = 1.0; p.add(hostField, gbc)
                 gbc.gridx = 0; gbc.gridy = 2; gbc.weightx = 0.0; p.add(JBLabel("代理端口:"), gbc)
                 gbc.gridx = 1; gbc.weightx = 1.0; p.add(portField, gbc)
-                gbc.gridx = 0; gbc.gridy = 3; gbc.gridwidth = 2; p.add(sslCheck, gbc)
-                gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 2; p.add(dnsCheck, gbc)
+                gbc.gridx = 0; gbc.gridy = 3; gbc.weightx = 0.0; p.add(JBLabel("连接超时 (ms):"), gbc)
+                gbc.gridx = 1; gbc.weightx = 1.0; p.add(connectTimeoutField, gbc)
+                gbc.gridx = 0; gbc.gridy = 4; gbc.weightx = 0.0; p.add(JBLabel("读取超时 (ms, 0=不限):"), gbc)
+                gbc.gridx = 1; gbc.weightx = 1.0; p.add(readTimeoutField, gbc)
+                gbc.gridx = 0; gbc.gridy = 5; gbc.gridwidth = 2; p.add(debugDisableTimeoutCheck, gbc)
+                gbc.gridx = 0; gbc.gridy = 6; gbc.gridwidth = 2; p.add(sslCheck, gbc)
+                gbc.gridx = 0; gbc.gridy = 7; gbc.gridwidth = 2; p.add(dnsCheck, gbc)
                 return p
             }
 
@@ -997,6 +1114,9 @@ class ApiFoxMainPanel private constructor(private val project: Project) : JBPane
                 net.proxyMode = proxyCombo.selectedItem as ProxyMode
                 net.proxyHost = hostField.text.trim().ifEmpty { "127.0.0.1" }
                 net.proxyPort = portField.text.trim().toIntOrNull() ?: 8888
+                net.connectTimeoutMs = (connectTimeoutField.text.trim().toLongOrNull() ?: net.connectTimeoutMs).coerceAtLeast(0L)
+                net.readTimeoutMs = (readTimeoutField.text.trim().toLongOrNull() ?: net.readTimeoutMs).coerceAtLeast(0L)
+                net.disableReadTimeoutInDebug = debugDisableTimeoutCheck.isSelected
                 net.ignoreSslVerify = sslCheck.isSelected
                 net.disableReverseDns = dnsCheck.isSelected
                 super.doOKAction()

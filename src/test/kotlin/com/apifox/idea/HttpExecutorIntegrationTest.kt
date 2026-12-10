@@ -10,12 +10,15 @@ import com.apifox.idea.ui.response.ResponseViewerPanel
 import com.apifox.idea.util.ExportAndCurlUtils
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import okhttp3.Call
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 基于 MockWebServer 的真实网络发包集成测试：
@@ -623,5 +626,147 @@ class HttpExecutorIntegrationTest : BasePlatformTestCase() {
         assertNull(closedOthersAnchor)
         assertNull(closedRightAnchor)
         assertFalse(closedAllTriggered)
+    }
+
+    fun testMultipartFileAutoMimeTypeDetectionAndCurlExport() {
+        val tempDir = Files.createTempDirectory("apifox-mime-test-").toFile().apply { deleteOnExit() }
+        val pdfFile = File(tempDir, "contract.pdf").apply {
+            writeBytes("%PDF-1.4 fake pdf".toByteArray(Charsets.US_ASCII))
+            deleteOnExit()
+        }
+        val pngFile = File(tempDir, "logo.png").apply {
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            deleteOnExit()
+        }
+        val binFile = File(tempDir, "payload.unknownbin").apply {
+            writeBytes(byteArrayOf(0x01, 0x02, 0x03, 0x04))
+            deleteOnExit()
+        }
+
+        var capturedMultipartRaw = ""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path == "/upload-typed") {
+                    capturedMultipartRaw = request.body.readUtf8()
+                    MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                } else {
+                    MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val settings = IdeaApiFoxSettingsState.getInstance(project)
+        val baseUrl = server.url("").toString().trimEnd('/')
+        settings.getCurrentEnv().variables["baseUrl"] = baseUrl
+        settings.getCurrentEnv().variables["uploadDir"] = tempDir.absolutePath
+
+        val ep = ApiEndpointModel(
+            endpointId = "test-multipart-mime",
+            title = "上传类型识别",
+            framework = "Spring MVC",
+            method = HttpMethodType.POST,
+            url = "{{baseUrl}}/upload-typed",
+            bodyMode = BodyMode.FORM_DATA,
+            formData = mutableListOf(
+                FormFieldItem(true, "pdfDoc", FormFieldType.FILE, "{{uploadDir}}/contract.pdf", ""),
+                FormFieldItem(true, "logoImg", FormFieldType.FILE, pngFile.absolutePath, ""),
+                FormFieldItem(true, "rawBin", FormFieldType.FILE, binFile.absolutePath, "")
+            )
+        )
+
+        val resp = HttpExecutorService.getInstance(project).executeBlocking(ep)
+        assertEquals(200, resp.statusCode)
+        assertTrue(capturedMultipartRaw.contains("filename=\"${pdfFile.name}\""))
+        assertTrue(capturedMultipartRaw.contains("Content-Type: application/pdf"))
+        assertTrue(capturedMultipartRaw.contains("filename=\"${pngFile.name}\""))
+        assertTrue(capturedMultipartRaw.contains("Content-Type: image/png"))
+        assertTrue(capturedMultipartRaw.contains("filename=\"${binFile.name}\""))
+        assertTrue(capturedMultipartRaw.contains("Content-Type: application/octet-stream"))
+
+        val curl = ExportAndCurlUtils.toCurlCommand(ep, settings.getCurrentEnv().variables)
+        assertTrue(curl.contains(";type=application/pdf"))
+        assertTrue(curl.contains(";type=image/png"))
+    }
+
+    fun testDebugModeDisablesReadTimeoutAndSupportsManualCancel() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/debug-breakpoint" -> MockResponse()
+                        .setHeadersDelay(350, TimeUnit.MILLISECONDS)
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody("""{"resumed":true}""")
+                    "/slow-cancel" -> MockResponse()
+                        .setHeadersDelay(3000, TimeUnit.MILLISECONDS)
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody("""{"tooLate":true}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val settings = IdeaApiFoxSettingsState.getInstance(project)
+        val executor = HttpExecutorService.getInstance(project)
+        val baseUrl = server.url("").toString().trimEnd('/')
+        settings.getCurrentEnv().variables["baseUrl"] = baseUrl
+
+        val savedReadTimeout = settings.networkSettings.readTimeoutMs
+        val savedDisableInDebug = settings.networkSettings.disableReadTimeoutInDebug
+        try {
+            assertEquals(30000L, executor.resolveEffectiveReadTimeoutMs(settings.networkSettings, debugActive = false))
+            assertEquals(0L, executor.resolveEffectiveReadTimeoutMs(settings.networkSettings, debugActive = true))
+
+            settings.networkSettings.readTimeoutMs = 120L
+            settings.networkSettings.disableReadTimeoutInDebug = true
+
+            val ep = ApiEndpointModel(
+                endpointId = "test-debug-timeout",
+                title = "断点调试接口",
+                framework = "Spring MVC",
+                method = HttpMethodType.GET,
+                url = "{{baseUrl}}/debug-breakpoint"
+            )
+
+            // 1. 非 Debug 模式严格执行 120ms 读取超时
+            val nonDebugResp = executor.executeBlocking(ep, debugActiveOverride = false)
+            assertEquals(0, nonDebugResp.statusCode)
+            assertTrue(nonDebugResp.bodyText.contains("timed out", ignoreCase = true) || nonDebugResp.bodyText.contains("timeout", ignoreCase = true))
+
+            // 2. 开启 Debug 模式后自动禁用读取超时，等待 350ms 断点放行并正常拿到 200
+            val debugResp = executor.executeBlocking(ep, debugActiveOverride = true)
+            assertEquals(200, debugResp.statusCode)
+            assertTrue(debugResp.bodyText.contains("resumed"))
+
+            // 3. 验证用户手动点击「取消」中止请求
+            settings.networkSettings.readTimeoutMs = 10_000L
+            val slowEp = ep.copy(endpointId = "test-manual-cancel", url = "{{baseUrl}}/slow-cancel")
+            val callRef = AtomicReference<Call?>(null)
+            val future = executor.executeAsync(slowEp, callRef)
+            val waitDeadline = System.currentTimeMillis() + 2_000L
+            while (callRef.get() == null && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(20)
+            }
+            assertNotNull("应已捕获正在执行的 OkHttp Call 句柄", callRef.get())
+            callRef.get()?.cancel()
+            val cancelledResp = future.get(5, TimeUnit.SECONDS)
+            assertEquals(0, cancelledResp.statusCode)
+            assertEquals("已取消", cancelledResp.statusText)
+
+            // 4. 验证发送/取消双态主按钮状态切换
+            val sendBtn = PrimarySendButton()
+            assertEquals("发送", sendBtn.text)
+            sendBtn.setSendingState(true)
+            assertEquals("取消", sendBtn.text)
+            sendBtn.setCompactIconOnly(true)
+            assertEquals("", sendBtn.text)
+            sendBtn.setSendingState(false)
+            sendBtn.setCompactIconOnly(false)
+            assertEquals("发送", sendBtn.text)
+        } finally {
+            settings.networkSettings.readTimeoutMs = savedReadTimeout
+            settings.networkSettings.disableReadTimeoutInDebug = savedDisableInDebug
+        }
     }
 }

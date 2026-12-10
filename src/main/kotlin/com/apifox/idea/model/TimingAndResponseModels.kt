@@ -96,7 +96,8 @@ data class OfflineNetworkSettings(
     var disableReverseDns: Boolean = true,
     var connectTimeoutMs: Long = 10000L,
     var readTimeoutMs: Long = 30000L,
-    var writeTimeoutMs: Long = 30000L
+    var writeTimeoutMs: Long = 30000L,
+    var disableReadTimeoutInDebug: Boolean = true
 ) {
     fun normalizeNulls(): OfflineNetworkSettings = OfflineNetworkSettings(
         proxyMode = safeVal(proxyMode, ProxyMode.NO_PROXY),
@@ -106,7 +107,8 @@ data class OfflineNetworkSettings(
         disableReverseDns = disableReverseDns,
         connectTimeoutMs = connectTimeoutMs,
         readTimeoutMs = readTimeoutMs,
-        writeTimeoutMs = writeTimeoutMs
+        writeTimeoutMs = writeTimeoutMs,
+        disableReadTimeoutInDebug = disableReadTimeoutInDebug
     )
 }
 

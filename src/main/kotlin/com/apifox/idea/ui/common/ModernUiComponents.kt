@@ -304,6 +304,7 @@ class PrimarySendButton : JButton("发送", ApiFoxIcons.sendPlane(14)) {
 
     private var hovered = false
     private var compactOnly = false
+    private var sendingMode = false
 
     init {
         toolTipText = "发送请求 (Enter / Ctrl+Enter)"
@@ -332,10 +333,20 @@ class PrimarySendButton : JButton("发送", ApiFoxIcons.sendPlane(14)) {
 
     override fun getForeground(): Color = Color.WHITE
 
+    fun setSendingState(sending: Boolean) {
+        if (sendingMode == sending) return
+        sendingMode = sending
+        text = if (compactOnly) "" else if (sending) "取消" else "发送"
+        toolTipText = if (sending) "点击取消当前请求" else "发送请求 (Enter / Ctrl+Enter)"
+        updateSizing()
+        revalidate()
+        repaint()
+    }
+
     fun setCompactIconOnly(compact: Boolean) {
         if (compactOnly == compact) return
         compactOnly = compact
-        text = if (compact) "" else "发送"
+        text = if (compact) "" else if (sendingMode) "取消" else "发送"
         iconTextGap = if (compact) 0 else JBUI.scale(6)
         margin = if (compact) JBUI.insets(0, 8, 0, 8) else JBUI.insets(0, 12, 0, 12)
         updateSizing()
@@ -357,7 +368,7 @@ class PrimarySendButton : JButton("发送", ApiFoxIcons.sendPlane(14)) {
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             val arc = JBUI.scale(8).toFloat()
-            val baseColor = UiPalette.primaryBlue
+            val baseColor = if (sendingMode) UiPalette.dangerRed else UiPalette.primaryBlue
             g2.color = when {
                 !isEnabled -> Color(baseColor.red, baseColor.green, baseColor.blue, 120)
                 model.isPressed -> baseColor.darker()

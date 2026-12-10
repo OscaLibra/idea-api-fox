@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.apifox.idea"
-version = "1.1.5"
+version = "1.1.8"
 
 repositories {
     mavenCentral()

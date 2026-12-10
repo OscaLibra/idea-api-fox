@@ -1,6 +1,6 @@
 # IdeaApiFox
 
-[![Version](https://img.shields.io/badge/version-1.1.5-blue.svg)](https://github.com/OscaLibra/idea-api-fox/releases/tag/v1.1.5)
+[![Version](https://img.shields.io/badge/version-1.1.8-blue.svg)](https://github.com/OscaLibra/idea-api-fox/releases/tag/v1.1.8)
 [![IntelliJ IDEA](https://img.shields.io/badge/IntelliJ%20IDEA-2024.2%2B%20~%202026.x-orange.svg)](https://www.jetbrains.com/idea/)
 [![Target JDK](https://img.shields.io/badge/Target%20Project%20JDK-1.8%2B-green.svg)](#兼容性说明)
 [![Offline Ready](https://img.shields.io/badge/Offline-100%25%20Air--Gapped-brightgreen.svg)](#离线内网适配)
@@ -21,16 +21,17 @@
    - **调试面板 → 源码**：支持从任意调试标签页一键定位并跳转回对应的 Controller / Feign 接口方法定义处（即使手工创建的 URL 也支持路径回溯匹配）。
 
 2. **五级智能端口、Context-Path 与 Nacos 配置探测**
-   - 具备严格的多微服务模块隔离机制，彻底避免同一工程下多个服务并发启动时的端口缓存串扰。
+   - 具备严格的多微服务模块隔离机制，彻底避免同一工程下多个服务并发启动时的端口缓存或无主控制台日志串扰；支持运行态服务启动/停止事件实时广播自动切换页签来源状态。
    - 按以下 5 级优先级自动推导真实目标地址：
-     1. **运行期进程实时感知**：自动捕获控制台启动输出与本地 JVM JMX MBean 暴露的实际监听端口与 `context-path`；
+     1. **运行期进程实时感知**：自动捕获控制台启动输出与本地 JVM JMX MBean 暴露的实际监听端口与 `context-path`（进程停止后自动剔除并切回配置态）；
      2. **IDEA Run/Debug 启动配置**：解析 `--server.port`、`--spring.profiles.active` 等 VM 与程序参数；
      3. **Nacos 配置中心免启动拉取**：无需启动服务即可按需直连 Nacos OpenAPI 拉取 YAML / Properties 配置（支持多文档 `on-profile` 隔离、Maven `@...@` 过滤与 `${...}` 占位符解析、账密鉴权及匿名降级）；
      4. **本地多模块配置文件解析**：沿模块依赖拓扑自动扫描 `bootstrap` / `application` 等 `.yml` / `.yaml` / `.properties`；
      5. **环境变量兜底**：自动回落至当前选中环境的 `{{baseUrl}}`。
 
-3. **全类型参数推导与嵌套泛型 JSON 生成**
+3. **全类型参数推导、Multipart 智能识别与嵌套泛型 JSON 生成**
    - 自动识别并填充 `{pathVar}` 路径变量、Query 参数（支持标量类型与复杂 POJO 对象属性自动展平）、Header 请求头及 Multipart 文件上传参数（识别 `MultipartFile`、`UploadedFile`、`@FormDataParam`）。
+   - 内置纯离线 MIME Type 智能探测（支持 `.pdf`、`.ofd`、Office、图片、压缩包等标准后缀映射与无后缀文件魔数头嗅探，支持文件路径 `{{变量}}` 插值与 `cURL` `;type=` 同步导出）。
    - 支持 `@RequestBody` 复杂嵌套泛型 DTO/VO 结构的递归展开与 JSON 示例报文生成，内置循环引用防护。
 
 4. **四大企业级鉴权与项目全局继承**
@@ -44,9 +45,9 @@
    - 基于 `System.nanoTime()` 与 `OkHttp EventListener` 精确统计 **前置准备/签名 → DNS 解析 → TCP 连接 → TLS 握手 → 请求体发送 → 首字节等待（TTFB） → 响应体下载** 7 个阶段的亚毫秒级耗时，直观展示 Keep-Alive 连接复用与 TLS 加密套件详情。
    - 自动保存最近 80 条本地请求历史快照，支持分栏预览与一键全量还原（完整恢复 URL、参数、请求头、请求体、响应报文与 7 阶段耗时瀑布图）。
 
-6. **纯离线内网适配与协作导出**
+6. **Debug 进断点自动防超时与纯离线内网适配**
    - 纯离线 `.zip` 安装包开箱即用，不产生任何外网请求或遥测数据。
-   - 支持环境级一键忽略内网自签名 SSL 证书、配置 HTTP / SOCKS5 代理、一键复制携带已解析鉴权头的完整 `cURL` 命令，以及离线 JSON 配置文件的导入导出。
+   - 自动感知本机/远程 Debug 调试会话并默认放开读取超时（防进断点停留触发 `Read timed out`），请求期间主按钮切换为红色「取消」键支持随时手动中止；支持自定义连接/读取超时、环境级忽略内网自签名 SSL 证书、HTTP / SOCKS5 代理配置、一键复制携带已解析鉴权头的完整 `cURL` 命令，以及离线 JSON 配置文件的导入导出。
 
 ---
 
@@ -64,7 +65,7 @@
 
 ### 方式一：通过 Release 离线包安装（推荐）
 
-1. 前往本仓库 [Releases 页面](https://github.com/OscaLibra/idea-api-fox/releases) 下载最新离线安装包（例如 `idea-api-fox-1.1.5.zip`）。
+1. 前往本仓库 [Releases 页面](https://github.com/OscaLibra/idea-api-fox/releases) 下载最新离线安装包（例如 `idea-api-fox-1.1.8.zip`）。
 2. 打开 IntelliJ IDEA，进入 `Settings`（macOS 为 `Preferences`） -> `Plugins`。
 3. 点击插件页右上角的齿轮图标 `⚙️` -> 选择 **`Install Plugin from Disk...`**。
 4. 选中下载好的 `.zip` 压缩包完成安装，根据提示重启或直接启用即可在 IDE 右侧边栏看到 **IdeaApiFox** 图标。
@@ -84,7 +85,7 @@ cd idea-api-fox
 .\gradlew.bat buildPlugin
 ```
 
-构建完成后，生成的离线安装包位于 `build/distributions/idea-api-fox-1.1.5.zip`。如需运行单元测试与集成测试，可执行：
+构建完成后，生成的离线安装包位于 `build/distributions/idea-api-fox-1.1.8.zip`。如需运行单元测试与集成测试，可执行：
 
 ```bash
 ./gradlew test

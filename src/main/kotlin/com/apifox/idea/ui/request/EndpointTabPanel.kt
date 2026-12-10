@@ -7,6 +7,7 @@ import com.apifox.idea.storage.IdeaApiFoxSettingsState
 import com.apifox.idea.ui.common.*
 import com.apifox.idea.ui.response.ResponseViewerPanel
 import com.apifox.idea.util.ExportAndCurlUtils
+import com.apifox.idea.util.MimeTypeDetector
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.intellij.openapi.application.ModalityState
@@ -24,10 +25,13 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ModalityUiUtil
 import com.intellij.util.ui.JBUI
+import okhttp3.Call
 import java.awt.*
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.*
 import javax.swing.table.DefaultTableModel
 
@@ -165,6 +169,8 @@ class EndpointTabPanel(
     private val prettyGson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
     private val originBanner = UrlOriginBannerPanel(project) { triggerForceReDetect() }
     private var compactWidthActive = false
+    private val activeCallRef = AtomicReference<Call?>(null)
+    private var requestInFlight = false
 
     init {
         minimumSize = Dimension(JBUI.scale(220), JBUI.scale(120))
@@ -483,18 +489,36 @@ class EndpointTabPanel(
         SourceCodeNavigator.navigateToEndpointSource(project, current)
     }
 
+    fun resetStaleRuntimeOriginToFallback() {
+        if (model.originType != UrlOriginType.RUNTIME_PROCESS) return
+        model.originType = UrlOriginType.FALLBACK_ENV
+        model.originSourceName = "{{baseUrl}}"
+        model.originDetailTooltip = "运行态进程已停止，回退使用环境变量 {{baseUrl}}"
+        originBanner.updateFromModel(model)
+        onRoutingHeaderChangedCallback(model)
+    }
+
     private fun triggerSendRequest() {
+        if (requestInFlight) {
+            activeCallRef.get()?.cancel()
+            return
+        }
         val current = syncModelFromUi()
         val settings = IdeaApiFoxSettingsState.getInstance(project)
         settings.savedEndpoints[current.endpointId] = current.deepCopy()
         settings.persistSecretsToVault()
         onRoutingHeaderChangedCallback(current)
-        sendBtn.isEnabled = false
-        responseViewer.setLoading()
 
-        HttpExecutorService.getInstance(project).executeAsync(current).whenComplete { resp, err ->
+        val executor = HttpExecutorService.getInstance(project)
+        val debugWaiting = settings.networkSettings.disableReadTimeoutInDebug && executor.isProjectInDebugMode()
+        requestInFlight = true
+        sendBtn.setSendingState(true)
+        responseViewer.setLoading(debugWaiting)
+
+        executor.executeAsync(current, activeCallRef).whenComplete { resp, err ->
             ModalityUiUtil.invokeLaterIfNeeded(ModalityState.defaultModalityState()) {
-                sendBtn.isEnabled = true
+                requestInFlight = false
+                sendBtn.setSendingState(false)
                 if (err != null) {
                     Messages.showErrorDialog(project, "执行失败: ${err.message}", "IdeaApiFox")
                 } else {
@@ -662,6 +686,11 @@ class EndpointTabPanel(
         FileChooser.chooseFile(desc, project, null) { vFile ->
             formTableModel.setValueAt("File", row, 2)
             formTableModel.setValueAt(vFile.path, row, 3)
+            val currentDesc = formTableModel.getValueAt(row, 4)?.toString().orEmpty().trim()
+            if (currentDesc.isEmpty() || currentDesc == "Multipart 文件" || currentDesc.startsWith("Multipart (")) {
+                val mime = MimeTypeDetector.detectContentType(File(vFile.path))
+                formTableModel.setValueAt("Multipart ($mime)", row, 4)
+            }
         }
     }
 

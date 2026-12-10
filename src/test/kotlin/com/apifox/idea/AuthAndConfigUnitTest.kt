@@ -5,14 +5,20 @@ import com.apifox.idea.model.*
 import com.apifox.idea.parser.type.NacosConfigClient
 import com.apifox.idea.parser.type.NacosConnectionMeta
 import com.apifox.idea.parser.type.ProjectPortDetector
+import com.apifox.idea.parser.type.RuntimeServerEvent
+import com.apifox.idea.parser.type.RuntimeServerEventKind
 import com.apifox.idea.parser.type.RuntimeServerRegistry
+import com.apifox.idea.util.MimeTypeDetector
+import com.intellij.execution.process.ProcessHandler
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.Base64
 
 class AuthAndConfigUnitTest {
@@ -466,5 +472,119 @@ class AuthAndConfigUnitTest {
         val unrelatedText = "Tomcat started on port(s): 63003 (http) Started SpotZhejiangApplication"
         assertFalse(gansuUnique.any { unrelatedText.contains(it, ignoreCase = true) })
         assertTrue(ProjectPortDetector.extractUniqueModuleTokens("spot-zhejiang", listOf("spot-gansu", "spot-shandong")).contains("zhejiang"))
+    }
+
+    @Test
+    fun testMimeTypeDetectionForMultipartFiles() {
+        assertEquals("application/pdf", MimeTypeDetector.detectContentType(File("report.pdf")))
+        assertEquals("application/pdf", MimeTypeDetector.detectContentType(File("CONTRACT.PDF")))
+        assertEquals("application/ofd", MimeTypeDetector.detectContentType(File("invoice.ofd")))
+        assertEquals(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            MimeTypeDetector.detectContentType(File("sheet.xlsx"))
+        )
+        assertEquals("image/png", MimeTypeDetector.detectContentType(File("avatar.png")))
+        assertEquals(MimeTypeDetector.DEFAULT_BINARY_MIME, MimeTypeDetector.detectContentType(File("raw.unknownbin")))
+
+        // 验证无后缀名文件通过魔数头识别出 PDF
+        val noExtPdf = Files.createTempFile("apifox-magic-", "").toFile().apply {
+            writeBytes("%PDF-1.7\n%mock content".toByteArray(StandardCharsets.US_ASCII))
+            deleteOnExit()
+        }
+        assertEquals("application/pdf", MimeTypeDetector.detectContentType(noExtPdf))
+    }
+
+    @Test
+    fun testRuntimeServerRegistryLifecycleEventsAndTerminatedPruning() {
+        class StubProcessHandler(
+            @Volatile var terminated: Boolean = false,
+            @Volatile var terminating: Boolean = false
+        ) : ProcessHandler() {
+            override fun destroyProcessImpl() {
+                terminating = true
+                terminated = true
+                notifyProcessTerminated(0)
+            }
+
+            override fun detachProcessImpl() {
+                terminated = true
+                notifyProcessDetached()
+            }
+
+            override fun detachIsDefault(): Boolean = false
+            override fun getProcessInput(): java.io.OutputStream? = null
+            override fun isProcessTerminated(): Boolean = terminated
+            override fun isProcessTerminating(): Boolean = terminating
+        }
+
+        val registry = RuntimeServerRegistry()
+        val events = mutableListOf<RuntimeServerEvent>()
+        registry.addStateListener { events.add(it) }
+
+        val handler = StubProcessHandler()
+        registry.registerRunMetadata(
+            runName = "SpotShareApplication",
+            handler = handler,
+            moduleName = "spot-share",
+            mainClass = "com.spot.share.SpotShareApplication",
+            isDebug = true
+        )
+        registry.recordOutputLine(
+            runName = "SpotShareApplication",
+            handler = handler,
+            line = "Tomcat started on port(s): 61001 (http) with context path '/share'",
+            moduleName = "spot-share",
+            mainClass = "com.spot.share.SpotShareApplication",
+            isDebug = true
+        )
+
+        assertEquals(1, registry.allServers().size)
+        assertTrue(registry.hasActiveDebugProcess())
+        assertEquals(1, events.count { it.kind == RuntimeServerEventKind.STARTED_OR_UPDATED && it.port == 61001 })
+
+        // 将进程标记为正在停止/已停止，allServers 与 getByRunName 应立刻自动剔除
+        handler.terminating = true
+        handler.terminated = true
+        assertTrue(registry.allServers().isEmpty())
+        assertNull(registry.getByRunName("SpotShareApplication"))
+        assertFalse(registry.hasActiveDebugProcess())
+        assertEquals(1, events.count { it.kind == RuntimeServerEventKind.TERMINATED && it.runName == "SpotShareApplication" })
+
+        // 多次重复 remove 保持幂等，不重复广播 TERMINATED 事件
+        registry.remove("SpotShareApplication", handler)
+        registry.remove("SpotShareApplication", handler)
+        assertEquals(1, events.count { it.kind == RuntimeServerEventKind.TERMINATED })
+    }
+
+    @Test
+    fun testMultiModuleConsoleLogWithoutHostModuleNeverBleedsToOtherService() {
+        // 1. 多模块工程中，无启动类名且无宿主模块的控制台日志（RunningApp）必须一票否决，严禁串台给其他服务
+        val blankViewerScore = ProjectPortDetector.evaluateViewerEditorMatch(
+            controllerModule = null,
+            hostModule = null,
+            dependsOnController = false,
+            appName = "",
+            uniqueModuleTokens = setOf("zhejiang"),
+            isSingleModuleProject = false
+        )
+        assertEquals(-1, blankViewerScore)
+
+        // 2. 启动 A 服务（SpotShareApplication）且命中端口 61001，绝不会匹配 B 服务（uniqueTokens=[zhejiang]）
+        val shareViewerScore = ProjectPortDetector.evaluateViewerEditorMatch(
+            controllerModule = null,
+            hostModule = null,
+            dependsOnController = false,
+            appName = "SpotShareApplication",
+            uniqueModuleTokens = setOf("zhejiang"),
+            isSingleModuleProject = false
+        )
+        assertEquals(-1, shareViewerScore)
+
+        // 3. 命令行 -classpath 含兄妹模块 jar 时，extractMainClassFromCmdLine 仅提取主类名，不会混入其他模块词根
+        val cmdLine = """D:\jdk21\bin\java.exe -agentlib:jdwp=transport=dt_socket,server=y -classpath "D:\repo\spot-zhejiang-api-1.0.jar;D:\repo\spot-gansu\target\classes" com.spot.share.SpotShareApplication --spring.profiles.active=local"""
+        val extractedMain = ProjectPortDetector.extractMainClassFromCmdLine(cmdLine)
+        assertEquals("com.spot.share.SpotShareApplication", extractedMain)
+        assertFalse(extractedMain!!.contains("zhejiang", ignoreCase = true))
+        assertFalse(extractedMain.contains("gansu", ignoreCase = true))
     }
 }
